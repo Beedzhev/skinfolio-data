@@ -1,0 +1,56 @@
+name: Collect market
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack update.zip
+        if: hashFiles('update.zip') != ''
+        run: |
+          unzip -oq update.zip -d /tmp/u
+          rm -rf /tmp/u/.github
+          cp -a /tmp/u/. .
+          git rm -q update.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Apply update.zip"
+          git push
+
+      - uses: actions/setup-python@v5
+        if: hashFiles('collector/collect.py') != ''
+        with:
+          python-version: "3.12"
+
+      - name: Collect
+        if: hashFiles('collector/collect.py') != ''
+        run: |
+          pip install -q requests brotli pillow
+          python collector/collect.py
+
+      - name: Commit data
+        if: hashFiles('collector/collect.py') != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
+          git add -A data icons || true
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -q -m "Market snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep 5; done
