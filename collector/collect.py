@@ -326,6 +326,9 @@ def main():
                        [7 * 86400, round(s(5) / d90 * 1000, 2)], [0, round(s(1) / d90 * 1000, 2)]]
     sp = os.path.join(DATA, "index_state.json.gz")
     state = load_gz(sp, {})
+    # Формула текущей цены поменялась (v2): старый цепной ряд несопоставим — начинаем заново от агрегатов.
+    if state.get("method") != 2:
+        state = {"method": 2}
     idx_prices = {n: latest[n][1] for n in base_set}
     state = chain_index(state, idx_prices, cats, agg_seed, now)
     save_gz(sp, state)
