@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skinfolio — вход через Steam</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0f12;color:#e8eaed;font:16px/1.5 system-ui,sans-serif;text-align:center}
+a{display:inline-block;margin-top:16px;padding:14px 22px;border-radius:14px;background:#3d7bfd;color:#fff;text-decoration:none;font-weight:600}</style></head>
+<body><main><h1 style="font-size:22px">Возвращаемся в Skinfolio…</h1>
+<p id="t">Если приложение не открылось само, нажмите кнопку.</p><a id="b" href="#">Открыть Skinfolio</a></main>
+<script>
+// Steam после входа возвращает сюда параметры OpenID. Передаём их приложению как есть:
+// подпись проверяет само приложение запросом check_authentication к Steam.
+var q = location.search || "";
+var target = "skinfolio://auth" + q;
+document.getElementById("b").href = target;
+if (q.indexOf("openid.claimed_id") < 0) { document.getElementById("t").textContent = "Вход не завершён. Вернитесь в приложение и попробуйте снова."; }
+else { location.replace(target); }
+</script></body></html>
