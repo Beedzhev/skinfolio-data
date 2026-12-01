@@ -21,7 +21,8 @@ DATA = os.path.join(ROOT, "data")
 UA = {"User-Agent": "skinfolio-collector/1.0 (+https://github.com/Beedzhev/skinfolio-data)",
       "Accept-Encoding": "br, gzip"}
 CURRENCIES = ["USD", "EUR", "GEL", "RUB", "UAH", "KZT", "TRY", "GBP", "PLN", "CNY", "BYN", "AMD", "AZN", "UZS"]
-FORMAT = 1
+FORMAT = 2
+SOURCES = ["sp", "mc", "wx"]   # Skinport, Market.CSGO, Waxpeer; "c" — консенсус
 STEP = 2 * 3600          # шаг внутридневных снимков
 INTRADAY_KEEP = 48 * 3600
 
@@ -62,15 +63,33 @@ def save_gz(path, obj):
 
 
 def current_price(h24, d7, v24, v7, mn, sug):
-    """Текущая цена: медиана продаж за сутки, если сделок хватает; иначе за неделю; иначе лучший лот."""
-    if h24 is not None and v24 >= 2:
+    """Текущая цена Skinport.
+
+    Медиана за сутки — только если сделок за сутки достаточно (≥5): у редких
+    предметов 1–2 продажи за день легко дают выброс (нож Fade FN: $1994 по двум
+    сделкам при медиане недели $1558 и лотах $1540–1615 на других площадках).
+    Иначе медиана недели, иначе — самый дешёвый лот.
+    """
+    if h24 is not None and v24 >= 5:
         return h24
-    if d7 is not None and v7 >= 2:
+    if d7 is not None and v7 >= 3:
+        if mn is not None and v7 < 10:
+            return min(d7, mn)
         return d7
-    for x in (mn, h24, d7, sug):
+    for x in (mn, d7, h24, sug):
         if x is not None:
             return x
     return None
+
+
+def consensus(vals):
+    """Консенсус площадок: медиана доступных цен (при двух — меньшая, она реалистичнее для продажи)."""
+    v = sorted(x for x in vals if x is not None and x > 0)
+    if not v:
+        return None
+    if len(v) == 2:
+        return v[0]
+    return v[len(v) // 2]
 
 
 def category(name, cat_entry):
@@ -124,6 +143,35 @@ def build_catalog(names):
     return out
 
 
+def snap_series(path, prices, slot, now):
+    d = load_gz(path, {"ts": [], "items": {}})
+    if not d["ts"] or d["ts"][-1] != slot:
+        d["ts"].append(slot)
+        for a in d["items"].values():
+            a.append(None)
+    k = len(d["ts"]) - 1
+    for n, p in prices.items():
+        d["items"].setdefault(n, [None] * len(d["ts"]))[k] = p
+    cut = len(d["ts"]) - sum(1 for t in d["ts"] if t > now - INTRADAY_KEEP)
+    if cut > 0:
+        d["ts"] = d["ts"][cut:]
+        d["items"] = {n: a[cut:] for n, a in d["items"].items()}
+    d["items"] = {n: a for n, a in d["items"].items() if any(x is not None for x in a)}
+    save_gz(path, d)
+
+
+def daily(path, prices, today):
+    m = load_gz(path, {"days": [], "items": {}})
+    if not m["days"] or m["days"][-1] != today:
+        m["days"].append(today)
+        for a in m["items"].values():
+            a.append(None)
+    k = len(m["days"]) - 1
+    for n, p in prices.items():
+        m["items"].setdefault(n, [None] * len(m["days"]))[k] = p
+    save_gz(path, m)
+
+
 def chain_index(state, prices, cats, agg_seed, now):
     """Цепной индекс: каждое новое значение = прошлое × (Σ цен сейчас / Σ тех же предметов в прошлый раз)."""
     groups = ["all", "knife", "gloves", "rifle", "pistol", "case", "sticker", "agent"]
@@ -156,6 +204,7 @@ def chain_index(state, prices, cats, agg_seed, now):
 def main():
     now = int(time.time())
     slot = now - now % STEP
+    today = dt.datetime.utcfromtimestamp(now).strftime("%Y-%m-%d")
     print("Skinport items…", flush=True)
     items = get_json("https://api.skinport.com/v1/items?app_id=730&currency=USD&tradable=0")
     print(" ", len(items), flush=True)
@@ -164,6 +213,21 @@ def main():
     hist = get_json("https://api.skinport.com/v1/sales/history?app_id=730&currency=USD")
     print(" ", len(hist), flush=True)
     HM = {h["market_hash_name"]: h for h in hist}
+    MC, WX = {}, {}
+    try:
+        print("Market.CSGO…", flush=True)
+        for it in get_json("https://market.csgo.com/api/v2/prices/USD.json").get("items", []):
+            MC[it["market_hash_name"]] = (r2(float(it["price"])), int(it.get("volume") or 0))
+    except Exception as e:
+        print("Market.CSGO failed:", e)
+    try:
+        print("Waxpeer…", flush=True)
+        for it in get_json("https://api.waxpeer.com/v1/prices?game=csgo&minified=1").get("items", []):
+            if it.get("min"):
+                WX[it["name"]] = (r2(it["min"] / 1000), int(it.get("count") or 0))
+    except Exception as e:
+        print("Waxpeer failed:", e)
+    print("  mc", len(MC), "wx", len(WX), flush=True)
     IM = {i["market_hash_name"]: i for i in items}
 
     print("FX…", flush=True)
@@ -180,17 +244,20 @@ def main():
         return r2(x.get("median")), int(x.get("volume") or 0)
 
     latest = {}
-    for n in set(IM) | set(HM):
+    for n in set(IM) | set(HM) | set(MC) | set(WX):
         h, i = HM.get(n), IM.get(n, {})
         h24, v24 = med(h, "last_24_hours")
         d7, v7 = med(h, "last_7_days")
         d30, v30 = med(h, "last_30_days")
         d90, v90 = med(h, "last_90_days")
         mn, sug, q = r2(i.get("min_price")), r2(i.get("suggested_price")), int(i.get("quantity") or 0)
-        cur = current_price(h24, d7, v24, v7, mn, sug)
-        if cur is None:
+        sp = current_price(h24, d7, v24, v7, mn, sug) if (h or i) else None
+        mc, mcv = MC.get(n, (None, 0))
+        wx, wxc = WX.get(n, (None, 0))
+        c = consensus([sp, mc, wx])
+        if c is None:
             continue
-        latest[n] = [cur, h24, d7, d30, d90, v24, v7, v30, mn, q, sug]
+        latest[n] = [c, sp, mc, wx, h24, d7, d30, d90, v24, v7, v30, mn, q, mcv, wxc]
     print("priced items:", len(latest), flush=True)
 
     # Каталог обновляем раз в сутки (он большой и меняется редко) или если появились новые предметы.
@@ -204,10 +271,14 @@ def main():
     cats = {n: (catalog.get(n) or ["", "", category(n, None), ""])[2] for n in latest}
 
     save_gz(os.path.join(DATA, "latest.json.gz"), {"v": FORMAT, "ts": now, "fx": fx,
-            "cols": ["cur", "h24", "d7", "d30", "d90", "v24", "v7", "v30", "min", "qty", "sug"], "items": latest})
+            "cols": ["c", "sp", "mc", "wx", "h24", "d7", "d30", "d90", "v24", "v7", "v30", "sp_min", "sp_qty", "mc_vol", "wx_cnt"],
+            "sources": {"c": "Консенсус", "sp": "Skinport", "mc": "Market.CSGO", "wx": "Waxpeer"}, "items": latest})
 
     # Внутридневные снимки — только ликвидные предметы, чтобы файл был лёгким.
-    liquid = {n: r[0] for n, r in latest.items() if r[7] >= 5}
+    liquid = {n: r[0] for n, r in latest.items() if (r[10] or 0) >= 5 or r[13] >= 20 or r[14] >= 20}
+    for col, src in ((0, "c"), (1, "sp"), (2, "mc"), (3, "wx")):
+        snap_series(os.path.join(DATA, f"intraday.{src}.json.gz"), {n: latest[n][col] for n in liquid if latest[n][col] is not None}, slot, now)
+        daily(os.path.join(DATA, "daily", today[:7] + f".{src}.json.gz"), {n: r[col] for n, r in latest.items() if r[col] is not None}, today)
     ip = os.path.join(DATA, "intraday.json.gz")
     intra = load_gz(ip, {"ts": [], "items": {}})
     if not intra["ts"] or intra["ts"][-1] != slot:
@@ -230,7 +301,6 @@ def main():
     save_gz(ip, intra)
 
     # Дневная история: последняя цена дня, по месяцу на файл.
-    today = dt.datetime.utcfromtimestamp(now).strftime("%Y-%m-%d")
     mp = os.path.join(DATA, "daily", today[:7] + ".json.gz")
     month = load_gz(mp, {"days": [], "items": {}})
     if not month["days"] or month["days"][-1] != today:
@@ -245,18 +315,18 @@ def main():
 
     # Индексы рынка.
     agg_seed = {}
-    base_set = [n for n, r in latest.items() if r[7] >= 20 and all(r[k] is not None for k in (1, 2, 3, 4))]
+    base_set = [n for n, r in latest.items() if (r[10] or 0) >= 20 and all(r[k] is not None for k in (4, 5, 6, 7))]
     for g in ["all", "knife", "gloves", "rifle", "pistol", "case", "sticker", "agent"]:
         b = [n for n in base_set if g == "all" or cats.get(n) == g]
         if len(b) < 5:
             continue
         s = lambda k: sum(latest[n][k] for n in b)
-        d90 = s(4)
-        agg_seed[g] = [[90 * 86400, 1000.0], [30 * 86400, round(s(3) / d90 * 1000, 2)],
-                       [7 * 86400, round(s(2) / d90 * 1000, 2)], [0, round(s(1) / d90 * 1000, 2)]]
+        d90 = s(7)
+        agg_seed[g] = [[90 * 86400, 1000.0], [30 * 86400, round(s(6) / d90 * 1000, 2)],
+                       [7 * 86400, round(s(5) / d90 * 1000, 2)], [0, round(s(1) / d90 * 1000, 2)]]
     sp = os.path.join(DATA, "index_state.json.gz")
     state = load_gz(sp, {})
-    idx_prices = {n: latest[n][0] for n in base_set}
+    idx_prices = {n: latest[n][1] for n in base_set}
     state = chain_index(state, idx_prices, cats, agg_seed, now)
     save_gz(sp, state)
     with open(os.path.join(DATA, "index.json"), "w") as f:
@@ -266,7 +336,8 @@ def main():
 
     with open(os.path.join(DATA, "meta.json"), "w") as f:
         json.dump({"v": FORMAT, "ts": now, "items": len(latest), "liquid": len(liquid),
-                   "months": sorted(x[:7] for x in os.listdir(os.path.join(DATA, "daily")))}, f)
+                   "sources": {"sp": len(IM), "mc": len(MC), "wx": len(WX)},
+                   "months": sorted({x[:7] for x in os.listdir(os.path.join(DATA, "daily"))})}, f)
 
     # Иконки для веб-прототипа (страница прототипа не может грузить картинки со Steam).
     icons(catalog)
